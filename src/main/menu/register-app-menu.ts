@@ -1,15 +1,14 @@
 import { BrowserWindow, Menu, app } from 'electron'
-import {
-  formatKeybindingList,
-  getEffectiveKeybindingsForAction,
-  type KeybindingActionId,
-  type KeybindingOverrides
-} from '../../shared/keybindings'
-import type { UpdateCheckOptions } from '../../shared/update-status-types'
+import { formatKeybindingList } from '../../shared/keybindings/formatting'
+import { getEffectiveKeybindingsForAction } from '../../shared/keybindings/effective'
+import type { KeybindingActionId, KeybindingOverrides } from '../../shared/keybindings/types'
+import type { UpdateCheckOptions } from '../../shared/updater/update-status-types'
 import { translateMain } from '../i18n/main-i18n'
 import { createAppMenuSelectionItem, resolveNativeEditTarget } from './app-menu-selection-item'
 import { createAppMenuQuitItems, type AppMenuQuitHandlers } from './app-menu-quit-item'
 import { createAppMenuReloadAndDevToolsItems } from './app-menu-reload-devtools-items'
+import { labeledAppMenuRole } from './labeled-app-menu-role'
+import { sendAppMenuPasteRequest } from '../window/editing/app-menu-paste-request'
 import { createAppWindowMenu } from './app-menu-window'
 
 export type AppearanceMenuState = {
@@ -28,6 +27,7 @@ export function getNextDefaultOnAppearanceSettingValue(current: boolean | undefi
 
 type RegisterAppMenuOptions = AppMenuQuitHandlers & {
   onOpenSettings: () => void
+  onOpenWorktreePalette: (window?: Electron.BaseWindow | null) => void
   onOpenSetupGuide: (window?: Electron.BaseWindow | null) => void
   onOpenFeatureTour: (window?: Electron.BaseWindow | null) => void
   onOpenCrashReport: (window?: Electron.BaseWindow | null) => void
@@ -41,7 +41,10 @@ type RegisterAppMenuOptions = AppMenuQuitHandlers & {
   onToggleAppearance: (key: AppearanceMenuKey) => void
   getAppearanceState: () => AppearanceMenuState
   getKeybindings?: () => KeybindingOverrides | undefined
-  toggleFocusedPageDevTools?: (focused: Electron.WebContents) => boolean
+  toggleFocusedPageDevTools?: (
+    focused: Electron.WebContents,
+    window: Electron.BrowserWindow | null
+  ) => boolean
   // app.name stays stable for Keychain; menus use the per-branch development label.
   appMenuLabel?: string
 }
@@ -49,6 +52,7 @@ type RegisterAppMenuOptions = AppMenuQuitHandlers & {
 function buildAndApplyMenu(options: RegisterAppMenuOptions): void {
   const {
     onOpenSettings,
+    onOpenWorktreePalette,
     onOpenSetupGuide,
     onOpenFeatureTour,
     onOpenCrashReport,
@@ -129,15 +133,15 @@ function buildAndApplyMenu(options: RegisterAppMenuOptions): void {
   const macAppMenu: Electron.MenuItemConstructorOptions = {
     label: options.appMenuLabel ?? app.name,
     submenu: [
-      { role: 'about' },
+      labeledAppMenuRole('about', 'menu.about', 'About Orca'),
       checkForUpdatesItem,
       settingsItem,
       { type: 'separator' },
-      { role: 'services' },
+      labeledAppMenuRole('services', 'menu.services', 'Services'),
       { type: 'separator' },
-      { role: 'hide' },
-      { role: 'hideOthers' },
-      { role: 'unhide' },
+      labeledAppMenuRole('hide', 'menu.hide', 'Hide Orca'),
+      labeledAppMenuRole('hideOthers', 'menu.hideOthers', 'Hide Others'),
+      labeledAppMenuRole('unhide', 'menu.unhide', 'Show All'),
       { type: 'separator' },
       ...createAppMenuQuitItems(options, options.appMenuLabel ?? app.name)
     ]
@@ -155,10 +159,10 @@ function buildAndApplyMenu(options: RegisterAppMenuOptions): void {
   const editMenu: Electron.MenuItemConstructorOptions = {
     label: translateMain('menu.edit', 'Edit'),
     submenu: [
-      { role: 'undo', ...undoRedoOptions },
-      { role: 'redo', ...undoRedoOptions },
+      { role: 'undo', label: translateMain('menu.undo', 'Undo'), ...undoRedoOptions },
+      { role: 'redo', label: translateMain('menu.redo', 'Redo'), ...undoRedoOptions },
       { type: 'separator' },
-      { role: 'cut' },
+      labeledAppMenuRole('cut', 'menu.cut', 'Cut'),
       createAppMenuSelectionItem({
         action: 'copy',
         label: translateMain('menu.copy', 'Copy'),
@@ -176,7 +180,7 @@ function buildAndApplyMenu(options: RegisterAppMenuOptions): void {
             if (nativeTarget) {
               return nativeTarget.paste()
             }
-            focusedWindow.webContents.send('ui:appMenuPaste')
+            sendAppMenuPasteRequest(focusedWindow.webContents)
             return
           }
 
@@ -265,10 +269,11 @@ function buildAndApplyMenu(options: RegisterAppMenuOptions): void {
       { type: 'separator' },
       {
         // Native accelerators would bypass the renderer's overlay mutual-exclusion handling.
-        label: `${translateMain('menu.openWorktreePalette', 'Open Worktree Palette')}\t${shortcutLabel('worktree.palette')}`
+        label: `${translateMain('menu.openWorktreePalette', 'Open Worktree Palette')}\t${shortcutLabel('worktree.palette')}`,
+        click: (_menuItem, window) => onOpenWorktreePalette(window)
       },
       { type: 'separator' },
-      { role: 'togglefullscreen' },
+      labeledAppMenuRole('togglefullscreen', 'menu.toggleFullScreen', 'Toggle Full Screen'),
       { type: 'separator' },
       appearanceSubmenu
     ]
@@ -287,7 +292,7 @@ function buildAndApplyMenu(options: RegisterAppMenuOptions): void {
         ? []
         : ([
             { type: 'separator' },
-            { role: 'about' },
+            labeledAppMenuRole('about', 'menu.about', 'About Orca'),
             checkForUpdatesItem
           ] satisfies Electron.MenuItemConstructorOptions[]))
     ]

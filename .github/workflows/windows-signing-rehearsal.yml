@@ -1,9 +1,17 @@
-﻿# Rehearse #7785 inner-PE/uninstaller signing then rebuilt installer signing without publication. SignPath cannot deep-sign NSIS; captured uninstaller shares first request. Manual test-signing auto-approves; release-signing needs production review. Proven runs 28987534795/28988432001.
+﻿# PAUSED (SignPath quota): SignPath's annual artifact-byte quota is nearly exhausted (each rehearsal
+# submits ~383 MB across inner binaries + installer). Require an explicit confirmation string before
+# running until Windows signing migrates off SignPath.
+# Rehearse #7785 inner-PE/uninstaller signing then rebuilt installer signing without publication. SignPath cannot deep-sign NSIS; captured uninstaller shares first request. Manual test-signing auto-approves; release-signing needs production review. Proven runs 28987534795/28988432001.
 name: Windows signing rehearsal
 
 on:
   workflow_dispatch:
     inputs:
+      confirm-quota-spend:
+        description: 'PAUSED (SignPath quota nearly exhausted): type "spend-signpath-quota" to run'
+        required: true
+        type: string
+        default: ''
       signing-policy-slug:
         description: SignPath signing policy
         type: choice
@@ -17,19 +25,34 @@ on:
         default: windows-inner-binaries-zip
 
 jobs:
+  quota-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require explicit SignPath quota confirmation
+        env:
+          CONFIRM: ${{ inputs.confirm-quota-spend }}
+        run: |
+          if [ "$CONFIRM" != "spend-signpath-quota" ]; then
+            echo "::error::windows-signing-rehearsal.yml is paused to preserve remaining SignPath artifact-byte quota (~383 MB per rehearsal). Pass confirm-quota-spend=spend-signpath-quota only when explicitly authorized."
+            exit 1
+          fi
+
   # Ship the same qualified template as release-cut so the reseal over SignPath-rewritten binaries is rehearsed too.
   orcad-template:
+    needs: quota-gate
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/qualified-orcad-template.yml
     with:
       ref: ${{ github.sha }}
-      # SignPath origin verification covers reusable-workflow jobs, so they stay GitHub-hosted.
-      fast_runners: false
+      standalone_bun: ${{ vars.ORCA_ORCAD_STANDALONE_BUN == 'true' }}
 
   rehearse:
-    needs: orcad-template
+    needs:
+      - quota-gate
+      - orcad-template
     # Why: SignPath origin verification requires GitHub-hosted runners, and
     # windows-2022 matches the real release job's build environment.
     runs-on: windows-2022
@@ -78,6 +101,11 @@ jobs:
           restore-keys: |
             electron-builder-win-
 
+      # Restore-keys bring back every older Electron zip; drop them so the next save keeps only this version.
+      - name: Prune stale Electron downloads
+        shell: bash
+        run: if [ -f config/scripts/electron-installation/prune-electron-download-cache.mjs ]; then node config/scripts/electron-installation/prune-electron-download-cache.mjs; fi
+
       # Why host-only: this job packages only for its own runner OS and
       # architecture, so the default host-scoped install is deliberate.
       - name: Install dependencies
@@ -110,10 +138,11 @@ jobs:
       - name: Package Windows app and export the NSIS uninstaller
         shell: pwsh
         env:
+          ORCA_REUSE_PREPARED_NATIVE_RUNTIME: '1'
           # Keep capture under runner.temp; all-negation files would include checkout leftovers in app.asar.
           ORCA_WIN_UNINSTALLER_EXPORT_PATH: ${{ runner.temp }}\uninstaller-signing\unsigned\orca-uninstaller.exe
         run: |
-          node config/scripts/ensure-native-runtime.mjs --runtime=electron
+          node config/scripts/native-build/node-addons/ensure-native-runtime.mjs --runtime=electron
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec electron-builder --config config/electron-builder.config.cjs --win --publish never
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -160,6 +189,9 @@ jobs:
           if (-not ($list | Where-Object { $_ -like '*conpty_console_list.node' })) {
             throw 'node-pty conpty_console_list.node was not staged; this is the file from issue #7785.'
           }
+          if (-not ($list -contains 'resources\bin\orca-terminal-host.exe')) {
+            throw 'resources\bin\orca-terminal-host.exe was not staged for signing; unpacked layout changed?'
+          }
 
           Set-Content -Path 'inner-signing-list.txt' -Value ($list -join "`n")
           Write-Host "Staged $($list.Count) unsigned PE files for signing:"
@@ -185,6 +217,11 @@ jobs:
 
       - name: Install SignPath PowerShell module
         uses: ./.github/actions/install-signpath-module
+
+      - name: Wait for unsigned inner binaries to be listed
+        uses: ./.github/actions/wait-for-run-artifact
+        with:
+          artifact-id: ${{ steps.upload-unsigned-inner.outputs.artifact-id }}
 
       - name: Submit inner binaries signing request
         id: submit-inner-signing
@@ -248,7 +285,7 @@ jobs:
 
       # Recompute template checksums over the signed bytes, then verify the template as release-cut does.
       - name: Reseal the orcad template over its signed binaries
-        run: node config/scripts/packaged-orcad-template.cjs --reseal-signed dist/win-unpacked inner-signing-list.txt
+        run: node config/scripts/orcad-distribution/template/packaged-orcad-template.cjs --reseal-signed dist/win-unpacked inner-signing-list.txt
 
       - name: Restore signed uninstaller for the installer rebuild
         shell: pwsh
@@ -293,6 +330,11 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+      - name: Wait for unsigned Windows installer to be listed
+        uses: ./.github/actions/wait-for-run-artifact
+        with:
+          artifact-id: ${{ steps.upload-unsigned-installer.outputs.artifact-id }}
+
       - name: Submit Windows installer signing request
         id: submit-installer-signing
         uses: signpath/github-action-submit-signing-request@v2
@@ -331,7 +373,7 @@ jobs:
             throw 'Signed Windows installer was not returned by SignPath.'
           }
           Copy-Item -Path $signedInstaller.FullName -Destination 'dist/orca-windows-setup.exe' -Force
-          node config/scripts/generate-windows-blockmap.mjs 'dist/orca-windows-setup.exe' 'dist/orca-windows-setup.exe.blockmap'
+          node config/scripts/desktop-distribution/windows/generate-windows-blockmap.mjs 'dist/orca-windows-setup.exe' 'dist/orca-windows-setup.exe.blockmap'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $installer = Get-Item 'dist/orca-windows-setup.exe'
@@ -391,7 +433,7 @@ jobs:
           Test-Signature 'installer: orca-windows-setup.exe' 'dist/orca-windows-setup.exe'
 
           # Extract/verify shipped bytes, including #7785. Builder 26.9+ removed bundled 7zip-bin (#6487).
-          $7zaOutput = node config/scripts/resolve-7za-path.mjs
+          $7zaOutput = node config/scripts/archives/seven-zip/resolve-7za-path.mjs
           $7zaExitCode = $LASTEXITCODE
           if ($7zaExitCode -ne 0) {
             throw "The 7za resolver exited with code $7zaExitCode for the signing rehearsal."

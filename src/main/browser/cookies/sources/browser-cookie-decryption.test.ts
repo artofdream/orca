@@ -1,52 +1,67 @@
-import { createCipheriv, createHash, randomBytes } from 'node:crypto'
+import { createCipheriv, createHash, pbkdf2Sync } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
-import { decryptCookieValueRaw } from './browser-cookie-decryption'
-import type { EncryptionKeyResult } from './browser-cookie-sqlite'
+import { decryptChromiumCookieValue } from './browser-cookie-decryption'
 
-const HOST_KEY = '.example.com'
-const cbcKey = randomBytes(16)
-const gcmKey = randomBytes(32)
-const cbcKeyResult: EncryptionKeyResult = { mode: 'aes-128-cbc', keysByVersion: { v10: cbcKey } }
-const gcmKeyResult: EncryptionKeyResult = { mode: 'aes-256-gcm', key: gcmKey }
+const key = pbkdf2Sync('synthetic-password', 'saltysalt', 1003, 16, 'sha1')
+const keyResult = { mode: 'aes-128-cbc' as const, keysByVersion: { v10: key } }
+const host = '.example.com'
 
-function hostKeyHash(hostKey: string): Buffer {
-  return createHash('sha256').update(hostKey).digest()
-}
-
-function encryptCbc(plaintext: Buffer): Buffer {
-  const cipher = createCipheriv('aes-128-cbc', cbcKey, Buffer.alloc(16, ' '))
+function encrypt(plaintext: Buffer): Buffer {
+  const cipher = createCipheriv('aes-128-cbc', key, Buffer.alloc(16, ' '))
   return Buffer.concat([Buffer.from('v10'), cipher.update(plaintext), cipher.final()])
 }
 
-function encryptGcm(plaintext: Buffer): Buffer {
-  const nonce = randomBytes(12)
-  const cipher = createCipheriv('aes-256-gcm', gcmKey, nonce)
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()])
-  return Buffer.concat([Buffer.from('v10'), nonce, ciphertext, cipher.getAuthTag()])
+function withHostHash(hostKey: string, value: Buffer): Buffer {
+  return Buffer.concat([createHash('sha256').update(hostKey).digest(), value])
 }
 
-describe('decryptCookieValueRaw host-key hash prefix', () => {
-  it('decrypts an empty value whose plaintext is only the hash', () => {
-    const encrypted = encryptCbc(hostKeyHash(HOST_KEY))
-    expect(decryptCookieValueRaw(encrypted, cbcKeyResult, HOST_KEY)).toEqual(Buffer.alloc(0))
+describe('decryptChromiumCookieValue', () => {
+  it('keeps pre-24 values whole even when they start with 32 non-ASCII bytes', () => {
+    const value = 'ПриветМирПриветМир|user=42|theme=dark'
+    expect(decryptChromiumCookieValue(encrypt(Buffer.from(value)), keyResult, host, 23)).toBe(value)
   })
 
-  it('decrypts an empty value on the Windows AES-GCM path', () => {
-    const encrypted = encryptGcm(hostKeyHash(HOST_KEY))
-    expect(decryptCookieValueRaw(encrypted, gcmKeyResult, HOST_KEY)).toEqual(Buffer.alloc(0))
+  it('strips the schema-24 host hash and drops rows whose hash does not match', () => {
+    const value = Buffer.from('ПриветМир|session=abc')
+    expect(
+      decryptChromiumCookieValue(encrypt(withHostHash(host, value)), keyResult, host, 24)
+    ).toBe(value.toString())
+    expect(
+      decryptChromiumCookieValue(encrypt(withHostHash('.other.com', value)), keyResult, host, 24)
+    ).toBeNull()
   })
 
-  it('keeps a pre-schema-24 value that has no prefix', () => {
-    const encrypted = encryptCbc(Buffer.from('plain-legacy-value'))
-    expect(decryptCookieValueRaw(encrypted, cbcKeyResult, HOST_KEY)).toEqual(
-      Buffer.from('plain-legacy-value')
-    )
+  it('drops every row a wrong key decrypts to garbage instead of importing it', () => {
+    const wrongKey = {
+      mode: 'aes-128-cbc' as const,
+      keysByVersion: { v10: pbkdf2Sync('other-password', 'saltysalt', 1003, 16, 'sha1') }
+    }
+    for (const schemaVersion of [23, 24]) {
+      for (let index = 0; index < 3000; index += 1) {
+        const plaintext = Buffer.from(`token-${index}-abcdefghijklmnopqrstuvwxyz0123456789`)
+        const encrypted = encrypt(schemaVersion >= 24 ? withHostHash(host, plaintext) : plaintext)
+        expect(decryptChromiumCookieValue(encrypted, wrongKey, host, schemaVersion)).toBeNull()
+      }
+    }
   })
 
-  it('still strips a binary prefix that is not this host key hash', () => {
-    const plaintext = Buffer.concat([hostKeyHash('.other.com'), Buffer.from('value')])
-    expect(decryptCookieValueRaw(encryptCbc(plaintext), cbcKeyResult, HOST_KEY)).toEqual(
-      Buffer.from('value')
-    )
+  it('rejects non-UTF-8 only when nothing stronger proves the key', () => {
+    const invalid = Buffer.from([0xff, 0xfe, 0x41])
+    expect(decryptChromiumCookieValue(encrypt(invalid), keyResult, host, 23)).toBeNull()
+    expect(decryptChromiumCookieValue(encrypt(invalid), keyResult, host, null)).toBeNull()
+    expect(
+      decryptChromiumCookieValue(encrypt(withHostHash(host, invalid)), keyResult, host, 24)
+    ).toBe('\u00ff\u00feA')
+  })
+
+  it('strips only an exact hash when the schema is unknown, and keeps hash-only empty values', () => {
+    const value = Buffer.from('plain-value')
+    expect(decryptChromiumCookieValue(encrypt(value), keyResult, host, null)).toBe('plain-value')
+    expect(
+      decryptChromiumCookieValue(encrypt(withHostHash(host, value)), keyResult, host, null)
+    ).toBe('plain-value')
+    expect(
+      decryptChromiumCookieValue(encrypt(withHostHash(host, Buffer.alloc(0))), keyResult, host, 24)
+    ).toBe('')
   })
 })
