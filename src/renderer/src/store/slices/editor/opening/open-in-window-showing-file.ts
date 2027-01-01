@@ -1,6 +1,6 @@
 // A file is open in one window per workspace, so an open or a jump made in another window ends there.
 
-import { runtimeEnvironmentIdUnlessTwin } from '@/lib/workspace/ownership/resolve-owner'
+import { windowHostId } from '@/lib/workspace/ownership/window-ownership-host'
 import { isShownInAnotherWindow } from '@/runtime/workspace-layout/frames/layout-frame-source-holds'
 import { afterPendingEntityTabs } from '@/runtime/workspace-layout/intents/layout-owner-pending-tabs'
 import { lineRevealNeedsSourceView } from '@/lib/editor/view-state/markdown-view-modes'
@@ -14,6 +14,7 @@ export type EditorOpenCall =
   | { action: 'openDiff'; args: Parameters<AppState['openDiff']> }
   | { action: 'openBranchDiff'; args: Parameters<AppState['openBranchDiff']> }
   | { action: 'openCommitDiff'; args: Parameters<AppState['openCommitDiff']> }
+  | { action: 'openPullRequestFileDiff'; args: Parameters<AppState['openPullRequestFileDiff']> }
   | { action: 'openConflictFile'; args: Parameters<AppState['openConflictFile']> }
 
 type Message =
@@ -37,10 +38,7 @@ function openChannel(): BroadcastChannel {
 export function isTabShownElsewhere(state: AppState, workspaceId: string, tabId: string): boolean {
   return (
     !state.unifiedTabsByWorktree?.[workspaceId]?.some((tab) => tab.id === tabId) &&
-    isShownInAnotherWindow(
-      workspaceId,
-      runtimeEnvironmentIdUnlessTwin(state, workspaceId) ?? undefined
-    )
+    isShownInAnotherWindow(workspaceId, windowHostId(state, workspaceId))
   )
 }
 
@@ -116,6 +114,13 @@ async function openHere(
     case 'openCommitDiff': {
       const [worktreeId, worktreePath, entry, compare, language, options] = args
       return state.openCommitDiff(worktreeId, worktreePath, entry, compare, language, {
+        ...options,
+        ...placement
+      })
+    }
+    case 'openPullRequestFileDiff': {
+      const [worktreeId, worktreePath, entry, pullRequest, language, options] = args
+      return state.openPullRequestFileDiff(worktreeId, worktreePath, entry, pullRequest, language, {
         ...options,
         ...placement
       })
